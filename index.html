@@ -2542,12 +2542,15 @@ function NuevaVenta({ vendedoras, clientes, addVenta, fmtPeso, catalogo, aliases
   const [fotoAmpliada, setFotoAmpliada] = useState(null);
   const [zoom, setZoom] = useState(1);
 
-  // Una vez abierto, el visor se queda abierto y va cambiando solo al remito que
-  // se esta revisando. Antes habia que volver a abrirlo en cada foto del lote.
-  // Se apaga con la ✕ y la eleccion queda guardada en este dispositivo, asi que
-  // al dia siguiente el visor ya arranca acompañando sin tener que abrirlo.
+  // El visor de la foto viene PRENDIDO: se abre solo con el primer remito del lote
+  // y despues va cambiando solo al que se esta revisando. Revisar un remito es
+  // mirar la foto, asi que tenerla cerrada por defecto obligaba a un clic que
+  // siempre se iba a dar.
+  // La ✕ lo apaga, y esa eleccion queda guardada en este dispositivo: el que no lo
+  // quiere lo cierra una vez y no vuelve a aparecer. Por eso se compara contra "0"
+  // y no contra "1" — sin nada guardado todavia, va prendido.
   const [seguirFoto, setSeguirFoto] = useState(() => {
-    try { return localStorage.getItem("cv_visor_sigue") === "1"; } catch { return false; }
+    try { return localStorage.getItem("cv_visor_sigue") !== "0"; } catch { return true; }
   });
   const recordarVisor = (v) => { try { localStorage.setItem("cv_visor_sigue", v ? "1" : "0"); } catch {} };
   const abrirVisor = (url) => { setFotoAmpliada(url); setZoom(1); setSeguirFoto(true); recordarVisor(true); };
