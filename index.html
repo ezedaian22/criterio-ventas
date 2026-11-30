@@ -2496,6 +2496,17 @@ function NuevaVenta({ vendedoras, clientes, addVenta, fmtPeso, catalogo, aliases
   const [fotoAmpliada, setFotoAmpliada] = useState(null);
   const [zoom, setZoom] = useState(1);
 
+  // Una vez abierto, el visor se queda abierto y va cambiando solo al remito que
+  // se esta revisando. Antes habia que volver a abrirlo en cada foto del lote.
+  // Se apaga con la ✕ y la eleccion queda guardada en este dispositivo, asi que
+  // al dia siguiente el visor ya arranca acompañando sin tener que abrirlo.
+  const [seguirFoto, setSeguirFoto] = useState(() => {
+    try { return localStorage.getItem("cv_visor_sigue") === "1"; } catch { return false; }
+  });
+  const recordarVisor = (v) => { try { localStorage.setItem("cv_visor_sigue", v ? "1" : "0"); } catch {} };
+  const abrirVisor = (url) => { setFotoAmpliada(url); setZoom(1); setSeguirFoto(true); recordarVisor(true); };
+  const cerrarVisor = () => { setFotoAmpliada(null); setSeguirFoto(false); recordarVisor(false); };
+
   // ── Mes del lote que se está cargando ──
   const MESES_N = ["Ene","Feb","Mar","Abr","May","Jun","Jul","Ago","Sep","Oct","Nov","Dic"];
   const hoyStr = () => hoyLocal();
@@ -2738,6 +2749,17 @@ function NuevaVenta({ vendedoras, clientes, addVenta, fmtPeso, catalogo, aliases
   const pendingCount = queue.filter(i => i.status === "pending" || i.status === "processing").length;
   const doneCount = queue.filter(i => i.status === "done").length;
 
+  // El visor sigue a la foto activa. El zoom NO se toca: si lo dejo en 140% para
+  // leer una letra chica, tiene que quedar en 140% en la siguiente.
+  useEffect(() => {
+    if (!seguirFoto) return;
+    // Lote terminado: no tiene sentido dejar colgada la ultima foto.
+    if (queue.length === 0) { if (fotoAmpliada) setFotoAmpliada(null); return; }
+    // El PDF no se muestra como imagen, asi que no hay nada que seguir.
+    if (!activeItem || activeItem.mediaType === "application/pdf") return;
+    if (activeItem.dataUrl && activeItem.dataUrl !== fotoAmpliada) setFotoAmpliada(activeItem.dataUrl);
+  }, [seguirFoto, activeItem, fotoAmpliada, queue.length]);
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
 
@@ -2762,7 +2784,7 @@ function NuevaVenta({ vendedoras, clientes, addVenta, fmtPeso, catalogo, aliases
             <button onClick={() => setZoom(1)}
               style={{ background: "#FFF8F5", border: "none", borderRadius: 5, padding: "5px 8px",
                        fontSize: 10, cursor: "pointer", fontFamily: "inherit" }}>Ajustar</button>
-            <button onClick={() => setFotoAmpliada(null)}
+            <button onClick={cerrarVisor} title="Cerrar y dejar de abrir la foto sola en cada remito"
               style={{ background: "#A85D43", color: "#fff", border: "none", borderRadius: 5,
                        padding: "5px 9px", fontSize: 10, cursor: "pointer", fontFamily: "inherit",
                        fontWeight: 600, marginLeft: "auto" }}>✕</button>
@@ -2879,9 +2901,9 @@ function NuevaVenta({ vendedoras, clientes, addVenta, fmtPeso, catalogo, aliases
                         <span style={{ fontSize: 30 }}>📄</span>
                         <span style={{ fontSize: 9, color: "#A85D43", fontWeight: 700 }}>PDF</span>
                       </div>
-                    : <img src={activeItem.dataUrl} alt="" onClick={() => { setFotoAmpliada(activeItem.dataUrl); setZoom(1); }}
+                    : <img src={activeItem.dataUrl} alt="" onClick={() => abrirVisor(activeItem.dataUrl)}
                         style={{ width: 90, height: 90, objectFit: "cover", borderRadius: 8, border: "1px solid #2A2A3E", cursor: "zoom-in", display: "block" }} />}
-                  {activeItem.mediaType !== "application/pdf" && <button onClick={() => { setFotoAmpliada(activeItem.dataUrl); setZoom(1); }}
+                  {activeItem.mediaType !== "application/pdf" && <button onClick={() => abrirVisor(activeItem.dataUrl)}
                     style={{ background: "none", border: "none", color: "#A85D43", cursor: "pointer", fontSize: 10,
                              padding: "3px 0", textDecoration: "underline", fontFamily: "inherit" }}>
                     🔍 Ver grande
