@@ -130,8 +130,15 @@ module.exports = async function handler(req, res) {
   //   · 429 de cuota      -> lo mismo: se sigue con la de al lado.
   // Despues de recorrer todos los modelos, si todo fue saturacion, una segunda
   // vuelta tras una pausa corta, porque los picos duran poco.
-  // El limite alcanza para dos intentos completos de 55s sin cortar uno al medio.
-  const limite = Date.now() + 115000;
+  //
+  // El limite se bajo de 115s a 75s cuando probar todas las keys dejo de cortarse
+  // al primer 503. Medido el 30/11: cuando Google esta mal, las 8 keys dan 503 a
+  // la vez, y descubrirlo tardaba 160 segundos. Una mala noticia a los dos minutos
+  // y medio es peor que a los setenta segundos: igual hay que reintentar despues.
+  // Un 503 vuelve en 1 o 2 segundos, asi que con 75s entran las dos vueltas
+  // completas cuando las fallas son rapidas, que es el caso que importa; cuando
+  // una se cuelga los 55s, el limite corta y avisa.
+  const limite = Date.now() + 75000;
   let huboSaturacion = false;
 
   for (let vuelta = 0; vuelta < 2 && Date.now() < limite; vuelta++) {
