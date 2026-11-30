@@ -1550,12 +1550,34 @@ function Resumen({ ventas, vendedoras, fmtPeso, MESES, getMonthKey }) {
   const cvm = (vid, a, i) => (comVendMes[vid] || {})[`${a}-${String(i + 1).padStart(2, "0")}`] || 0;
   const totComVend = (vid, a) => MESES.reduce((sum, _, i) => sum + cvm(vid, a, i), 0);
 
-  // Solo las que cobraron algo en alguno de los dos anios: una vendedora al 0%
-  // (o que todavia no vendio) seria una fila entera de guiones.
-  const vendConComision = vendedoras.filter(
-    v => totComVend(v.id, anio) > 0 || totComVend(v.id, anioAnt) > 0);
+  // Cuantas ventas hizo cada una en cada mes. Va debajo de la comision porque las
+  // dos cosas juntas dicen algo que ninguna dice sola: $200k en dos ventas grandes
+  // no es el mismo mes que $200k en veinte chicas.
+  const opsVendMes = (() => {
+    const m = {};
+    ventas.forEach(v => {
+      const k = getMonthKey(v.fecha);
+      if (!k) return;
+      const vid = v.vendedora_id || v.vendedoraId;
+      if (!vendedoras.find(x => x.id === vid)) return;
+      if (!m[vid]) m[vid] = {};
+      m[vid][k] = (m[vid][k] || 0) + 1;
+    });
+    return m;
+  })();
+  const ovm = (vid, a, i) => (opsVendMes[vid] || {})[`${a}-${String(i + 1).padStart(2, "0")}`] || 0;
+  const totOpsVend = (vid, a) => MESES.reduce((sum, _, i) => sum + ovm(vid, a, i), 0);
 
   const anioAnt = anio - 1;
+
+  // Entra el que vendio o cobro en alguno de los dos anios. Antes el filtro era solo
+  // por comision y dejaba afuera a quien trabaja al 0%: ahora que el cuadro tambien
+  // cuenta ventas, esas ventas existen y tienen que verse. Asi ademas la fila TOTAL
+  // de ventas da lo mismo que la fila Operaciones del cuadro de arriba.
+  const vendConComision = vendedoras.filter(
+    v => totComVend(v.id, anio) > 0 || totComVend(v.id, anioAnt) > 0
+      || totOpsVend(v.id, anio) > 0 || totOpsVend(v.id, anioAnt) > 0);
+
   const totVA = sumaAnio(anio, "total"), totVB = sumaAnio(anioAnt, "total");
   const totCA = sumaAnio(anio, "comision"), totCB = sumaAnio(anioAnt, "comision");
   const totOpsA = sumaAnio(anio, "ops"), totOpsB = sumaAnio(anioAnt, "ops");
@@ -1582,6 +1604,26 @@ function Resumen({ ventas, vendedoras, fmtPeso, MESES, getMonthKey }) {
              : <span style={{ fontSize: 14, fontWeight: 600, color: val ? (extra.color || "#2C1A14") : "#D8C4BA" }}>
                  {val ? fmtCorto(val) : "—"}
                </span>}
+    </td>
+  );
+
+  // Celda del cuadro por vendedor/a: la comision arriba y, chiquita abajo, la
+  // cantidad de ventas que la generaron.
+  const celdaCom = (val, ops, esFut, color) => (
+    <td style={{ padding: "6px 4px", textAlign: "center", whiteSpace: "nowrap",
+                 borderLeft: "1px solid #F4E6DE", lineHeight: 1.25,
+                 background: esFut ? "#FAF3EF" : "transparent" }}>
+      {esFut ? <span style={{ fontSize: 11, color: "#D8C4BA" }}>·</span> : (
+        <React.Fragment>
+          <span style={{ display: "block", fontSize: 14, fontWeight: 600,
+                         color: val ? color : "#D8C4BA" }}>{val ? fmtCorto(val) : "—"}</span>
+          {ops > 0 && (
+            <span style={{ display: "block", fontSize: 10, color: "#9A7570" }}>
+              {ops} vta{ops !== 1 ? "s" : ""}
+            </span>
+          )}
+        </React.Fragment>
+      )}
     </td>
   );
 
@@ -1768,13 +1810,13 @@ function Resumen({ ventas, vendedoras, fmtPeso, MESES, getMonthKey }) {
           <div style={{ padding: "10px 16px", borderBottom: "1px solid #F4E6DE",
                         display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
             <span style={{ fontSize: 11, color: "#6B4A3E", textTransform: "uppercase", letterSpacing: "0.1em" }}>
-              Comisión por vendedor/a <span style={{ color: "#9A7570" }}>{anio}</span>
+              Comisión y ventas por vendedor/a <span style={{ color: "#9A7570" }}>{anio}</span>
             </span>
             <button onClick={() => setVerVend(false)}
               style={{ background: "none", border: "none", color: "#A85D43", cursor: "pointer",
                        fontSize: 11, fontFamily: "inherit", textDecoration: "underline" }}>cerrar</button>
           </div>
-          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 820 }}>
+          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 900 }}>
             <thead>
               <tr style={{ borderBottom: "1px solid #E8C4B0" }}>
                 <th style={{ ...tdLabel, background: "#FFFDFB" }}></th>
@@ -1801,9 +1843,15 @@ function Resumen({ ventas, vendedoras, fmtPeso, MESES, getMonthKey }) {
                                                     && String(getMonthKey(vt.fecha)).startsWith(String(anio))), vendedoras, v)}
                     </span>
                   </td>
-                  {MESES.map((_, i) => celda(cvm(v.id, anio, i), esFuturo(anio, i), { color: v.color || "#A85D43" }))}
-                  <td style={{ ...tdTotal, fontSize: 13, color: v.color || "#A85D43" }}>
-                    {fmtCorto(totComVend(v.id, anio)) || "—"}
+                  {MESES.map((_, i) => celdaCom(cvm(v.id, anio, i), ovm(v.id, anio, i),
+                                                esFuturo(anio, i), v.color || "#A85D43"))}
+                  <td style={{ ...tdTotal, fontSize: 13, color: v.color || "#A85D43", lineHeight: 1.25 }}>
+                    <span style={{ display: "block" }}>{fmtCorto(totComVend(v.id, anio)) || "—"}</span>
+                    {totOpsVend(v.id, anio) > 0 && (
+                      <span style={{ display: "block", fontSize: 10, fontWeight: 500, color: "#9A7570" }}>
+                        {totOpsVend(v.id, anio)} vta{totOpsVend(v.id, anio) !== 1 ? "s" : ""}
+                      </span>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -1811,8 +1859,15 @@ function Resumen({ ventas, vendedoras, fmtPeso, MESES, getMonthKey }) {
               <tr style={{ background: "#FFF8F5", borderTop: "2px solid #E8C4B0" }}>
                 <td style={{ ...tdLabel, background: "#FFF8F5", fontSize: 11, fontWeight: 700, color: "#7A5848",
                              textTransform: "uppercase", letterSpacing: "0.06em" }}>Total</td>
-                {MESES.map((_, i) => celda(dm(anio, i).comision, esFuturo(anio, i), { color: "#A85D43" }))}
-                <td style={{ ...tdTotal, color: "#A85D43" }}>{fmtCorto(totCA) || "—"}</td>
+                {MESES.map((_, i) => celdaCom(dm(anio, i).comision,
+                  vendConComision.reduce((s, v) => s + ovm(v.id, anio, i), 0),
+                  esFuturo(anio, i), "#A85D43"))}
+                <td style={{ ...tdTotal, color: "#A85D43", lineHeight: 1.25 }}>
+                  <span style={{ display: "block" }}>{fmtCorto(totCA) || "—"}</span>
+                  <span style={{ display: "block", fontSize: 10, fontWeight: 500, color: "#9A7570" }}>
+                    {vendConComision.reduce((s, v) => s + totOpsVend(v.id, anio), 0)} vtas
+                  </span>
+                </td>
               </tr>
             </tbody>
           </table>
@@ -1880,7 +1935,8 @@ function Dashboard({ ventas, vendedoras, pagos, currentMes, getComisionMes, getP
         <p style={{ fontSize: 11, color: "#6B4A3E", letterSpacing: "0.1em", textTransform: "uppercase", marginBottom: 16 }}>Vendedoras — mes actual</p>
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           {vendedoras.map(v => {
-            const tventa = mesActual.filter(vt => (vt.vendedora_id || vt.vendedoraId) === v.id).reduce((s, vt) => s + Number(vt.total || 0), 0);
+            const delMes = mesActual.filter(vt => (vt.vendedora_id || vt.vendedoraId) === v.id);
+            const tventa = delMes.reduce((s, vt) => s + Number(vt.total || 0), 0);
             // Sin el `tventa > 0 ?` que habia antes: un pago hecho en un mes sin ventas
             // quedaba invisible y la vendedora figuraba "al dia" cuando no lo estaba.
             const comision = getComisionMes(v.id, currentMes);
@@ -1907,7 +1963,10 @@ function Dashboard({ ventas, vendedoras, pagos, currentMes, getComisionMes, getP
                 </div>
                 <div style={{ flex: 1 }}>
                   <p style={{ fontWeight: 600, fontSize: 14 }}>{v.nombre} <span style={{ fontSize: 11, color: "#6B4A3E" }}>({v.comision}%)</span></p>
-                  <p style={{ fontSize: 12, color: "#5A3828", marginTop: 2 }}>{fmtPeso(tventa)} en ventas</p>
+                  <p style={{ fontSize: 12, color: "#5A3828", marginTop: 2 }}>
+                    {fmtPeso(tventa)} en ventas
+                    <span style={{ color: "#9A7570" }}> · {delMes.length} vta{delMes.length !== 1 ? "s" : ""}</span>
+                  </p>
                 </div>
                 <div style={{ textAlign: "right" }}>
                   <p style={{ fontSize: 13, fontWeight: 700, color: deuda > 0 ? "#F87171" : deuda < 0 ? "#8A5A2B" : "#10B981" }}>{fmtPeso(Math.abs(deuda))}</p>
