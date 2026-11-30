@@ -24,7 +24,76 @@ const RESPALDOS = ["gemini-3.6-flash", "gemini-flash-latest"];
 // a los 25 hubiera convertido lecturas lentas pero buenas en errores.
 const TIMEOUT_INTENTO_MS = 55000;
 
+// Revisa UNA key con la peticion mas barata que existe: una imagen de 1x1 y tres
+// palabras. Sirve para saber en que estado esta cada key sin gastar una lectura.
+// Devuelve solo el estado — la key nunca sale del servidor.
+const PIXEL = "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==";
+
+async function revisarKey(apiKey, modelo) {
+  const esAIza = /^AIza/i.test(apiKey);
+  const base = `https://generativelanguage.googleapis.com/v1beta/models/${modelo}:generateContent`;
+  const url = esAIza ? `${base}?key=${encodeURIComponent(apiKey)}` : base;
+  const cabeceras = { "Content-Type": "application/json" };
+  if (!esAIza) cabeceras["x-goog-api-key"] = apiKey;
+
+  const control = new AbortController();
+  const reloj = setTimeout(() => control.abort(), 25000);
+  const t0 = Date.now();
+  try {
+    const resp = await fetch(url, {
+      method: "POST", headers: cabeceras, signal: control.signal,
+      body: JSON.stringify({
+        contents: [{ parts: [
+          { inline_data: { mime_type: "image/jpeg", data: PIXEL } },
+          { text: "Responde solo: OK" },
+        ] }],
+        generationConfig: { temperature: 0 },
+      }),
+    });
+    clearTimeout(reloj);
+    const data = await resp.json().catch(() => ({}));
+    const ms = Date.now() - t0;
+    const codigo = (data && data.error && data.error.code) || resp.status;
+    const mensaje = (data && data.error && data.error.message) || "";
+    if (resp.ok && !mensaje) return { estado: "anda", ms };
+    if (codigo === 429) {
+      // El texto del 429 dice si el tope es por minuto o por dia, y si la cuenta
+      // es del plan gratuito. Eso ultimo es lo que distingue una key facturada.
+      const txt = JSON.stringify((data && data.error) || "");
+      const gratuita = /FreeTier|free_tier/i.test(txt);
+      const porMinuto = /per ?minute|PerMinute|RequestsPerMinute/i.test(txt);
+      return {
+        estado: porMinuto ? "tope por minuto" : "sin cuota diaria",
+        plan: gratuita ? "GRATUITO" : "sin dato", ms,
+        detalle: mensaje.slice(0, 160),
+      };
+    }
+    if (codigo === 403 || codigo === 400) {
+      return { estado: "rechazada", ms, detalle: mensaje.slice(0, 160) };
+    }
+    return { estado: `HTTP ${codigo}`, ms, detalle: mensaje.slice(0, 120) };
+  } catch (e) {
+    clearTimeout(reloj);
+    return { estado: e.name === "AbortError" ? "no contesto en 25s" : "no se pudo conectar",
+             ms: Date.now() - t0 };
+  }
+}
+
 module.exports = async function handler(req, res) {
+  // GET /api/gemini?revisar=1 — estado de cada key, una por una. Es para saber
+  // cual key esta viva, cual se quedo sin cuota y cual es la facturada: la
+  // facturada no dice "FreeTier" cuando se pasa de un tope.
+  if (req.method === "GET" && req.query && req.query.revisar) {
+    const keys = (process.env.GEMINI_API_KEYS || "")
+      .split(/[\r\n]+/).map((k) => k.trim()).filter(Boolean);
+    if (keys.length === 0) return res.status(500).json({ error: "No hay GEMINI_API_KEYS en Vercel" });
+    const modelo = (req.query.modelo && String(req.query.modelo)) || RESPALDOS[0];
+    const estados = await Promise.all(
+      keys.map((k, i) => revisarKey(k, modelo).then((r) => ({ key: i + 1, formato: /^AIza/i.test(k) ? "AIza" : "AQ", ...r })))
+    );
+    return res.status(200).json({ modelo, keys: keys.length, estados });
+  }
+
   if (req.method !== "POST") return res.status(405).json({ error: "Solo POST" });
 
   const { base64, prompt, mimeType } = req.body || {};
