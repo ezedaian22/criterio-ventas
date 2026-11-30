@@ -8,6 +8,12 @@
 
 const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Por donde empieza la vuelta de keys. Vercel reusa el proceso entre llamadas,
+// asi que esto rota de verdad. Importa porque una key sin cuota se queda sin
+// cuota por el resto del dia: si se empieza siempre por la misma, cada lectura
+// paga esa falla antes de llegar a una que sirve.
+let arranque = 0;
+
 // Modelos a probar, en orden. Los de respaldo van al final: cada modelo tiene su
 // propia cuota, asi que cuando el primero se queda sin nafta el segundo suele andar.
 const RESPALDOS = ["gemini-3.6-flash", "gemini-flash-latest"];
@@ -113,16 +119,18 @@ module.exports = async function handler(req, res) {
     return { texto };
   }
 
-  // Cada tipo de falla se resuelve de una manera distinta, y confundirlas cuesta
-  // minutos de espera:
-  //   · 503 "high demand" -> el MODELO esta saturado, no la key. Probar las otras
-  //     7 keys contra el mismo modelo es tiempo tirado: hay que saltar al modelo
-  //     siguiente de inmediato. (Esto es lo que antes se comia los 45 segundos y
-  //     hacia que nunca se llegara al modelo de respaldo.)
-  //   · 429 de cuota     -> ahi SI importa la key: se sigue con la de al lado.
+  // Se prueban TODAS las keys contra un modelo antes de pasar al siguiente.
+  // Durante un tiempo esto no era asi: ante un 503 se saltaba de modelo, con la
+  // idea de que "high demand" hablaba del modelo y no de la key. Medido el
+  // 30/11/2026 eso es falso: en el mismo minuto la key 2 daba 503 y la key 3
+  // contestaba en 1,5 segundos. El 503 es de la cuenta, no del modelo, asi que
+  // cortar la vuelta dejaba 6 keys buenas sin probar.
+  //   · 503 "high demand" -> esa cuenta no tiene lugar ahora. Se sigue con la
+  //     key de al lado, que es otra cuenta. Vuelve en segundos, casi no cuesta.
+  //   · 429 de cuota      -> lo mismo: se sigue con la de al lado.
   // Despues de recorrer todos los modelos, si todo fue saturacion, una segunda
   // vuelta tras una pausa corta, porque los picos duran poco.
-  // Alcanza para dos intentos completos de 55s sin cortar uno por la mitad.
+  // El limite alcanza para dos intentos completos de 55s sin cortar uno al medio.
   const limite = Date.now() + 115000;
   let huboSaturacion = false;
 
@@ -133,19 +141,27 @@ module.exports = async function handler(req, res) {
     }
     for (const modelo of modelos) {
       if (Date.now() > limite) break;
-      for (let i = 0; i < keys.length; i++) {
+      for (let paso = 0; paso < keys.length; paso++) {
         if (Date.now() > limite) break;
+        const i = (arranque + paso) % keys.length;
         try {
           const r = await intentar(modelo, keys[i]);
           if (r.texto) {
+            // La proxima lectura arranca por la que acaba de funcionar.
+            arranque = i;
             return res.status(200).json({
               ok: true, texto: r.texto, keyUsada: i + 1, deCuantas: keys.length, modelo,
             });
           }
           ultimoError = `${r.fallo} (${modelo}, key ${i + 1})`;
           porKey[`key${i + 1}`] = r.fallo;
-          // Modelo saturado: no insistir con las demas keys, pasar al modelo siguiente
-          if (/HTTP 5/.test(r.fallo)) { huboSaturacion = true; break; }
+          // El 503 "high demand" NO es del modelo: es de la cuenta de esa key.
+          // Medido el 30/11: la key 2 daba 503 y, en el mismo momento, la key 3
+          // contestaba en 1,5 segundos. Antes aca se cortaba la vuelta y se
+          // pasaba al modelo siguiente, asi que 6 keys que andaban bien no se
+          // probaban nunca y la foto terminaba en "Gemini esta saturado".
+          // Un 503 vuelve en segundos, probar las demas keys casi no cuesta.
+          if (/HTTP 5/.test(r.fallo)) huboSaturacion = true;
         } catch (err) {
           ultimoError = err.message || String(err);
           porKey[`key${i + 1}`] = `no se pudo enviar: ${ultimoError}`;
@@ -161,7 +177,7 @@ module.exports = async function handler(req, res) {
   // pensar que uno se paso de algo, y no es eso.
   if (huboSaturacion) {
     return res.status(502).json({
-      error: "Gemini está saturado en este momento (es de Google, no de tus fotos ni de tu cuota). Suele durar poco: esperá unos segundos y tocá Reintentar.",
+      error: "Gemini no dio abasto con ninguna de las keys en este momento (no es por tu foto). Suele durar poco: esperá unos segundos y tocá Reintentar.",
       detalle: ultimoError, porKey, reintentable: true,
     });
   }
