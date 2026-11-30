@@ -516,6 +516,40 @@ function fmtPeso(n) {
   return "$" + Number(n || 0).toLocaleString("es-AR", { minimumFractionDigits: 0 });
 }
 
+// ── El % de comision se congela en cada venta ──
+// Cada venta guarda en `comision_pct` el porcentaje que tenia la vendedora el dia
+// que se cargo. Asi, corregir el % de alguien vale DE AHI EN ADELANTE y no
+// reescribe lo ya pagado: antes, cambiar un 3% por un 4% recalculaba los cuatro
+// anios de historia y dejaba todos los meses viejos descuadrados contra los pagos
+// que ya se habian hecho.
+// Las ventas cargadas antes de que existiera la columna no tienen el dato; para
+// esas se usa el % actual de la vendedora, que es exactamente lo que se venia
+// usando, asi que mientras no se toque ningun % nada cambia de lugar.
+function pctVenta(venta, vendedoras) {
+  const p = venta ? venta.comision_pct : null;
+  if (p !== null && p !== undefined && p !== "") return Number(p);
+  const v = (vendedoras || []).find(x => x.id === (venta.vendedora_id || venta.vendedoraId));
+  return v ? Number(v.comision || 0) : 0;
+}
+
+function comisionVenta(venta, vendedoras) {
+  return Number(venta.total || 0) * pctVenta(venta, vendedoras) / 100;
+}
+
+function sumaComision(ventas, vendedoras) {
+  return (ventas || []).reduce((s, vt) => s + comisionVenta(vt, vendedoras), 0);
+}
+
+// Para los carteles: si todas las ventas de una fila se cobraron al mismo %, se
+// muestra ese; si hubo un cambio en el medio, se muestra el rango, porque poner
+// uno solo seria mentir sobre la mitad de los meses.
+function etiquetaPct(ventas, vendedoras, vendedora) {
+  const pcts = [...new Set((ventas || []).map(vt => pctVenta(vt, vendedoras)))].sort((a, b) => a - b);
+  if (pcts.length === 0) return `${vendedora ? vendedora.comision : 0}%`;
+  if (pcts.length === 1) return `${pcts[0]}%`;
+  return `${pcts[0]}–${pcts[pcts.length - 1]}%`;
+}
+
 function getMonthKey(date) {
   if (!date) return "";
   // Handle Date objects from Supabase
@@ -660,9 +694,18 @@ function App({ onLogout, rol }) {
 
   // Devuelve { ok, error, avisos }. Quien la llama TIENE que mirar el ok antes de
   // decirle a la persona que la venta se guardo.
+  // Si la columna todavia no existe en Supabase, mandarla haria fallar el insert
+  // y se perderia la venta. Se mira una sola vez, sobre lo que ya vino cargado.
+  const hayColumnaPct = ventas.length > 0 && Object.prototype.hasOwnProperty.call(ventas[0], "comision_pct");
+
   const addVenta = async (venta) => {
     const { vendedoraId, _itemsCosto, ...rest } = venta;
     const row = { ...rest, vendedora_id: vendedoraId, fecha: venta.fecha || hoyLocal() };
+    // El % que rige HOY queda estampado en la venta y no se mueve mas.
+    if (hayColumnaPct) {
+      const vend = vendedoras.find(x => x.id === Number(vendedoraId));
+      if (vend) row.comision_pct = Number(vend.comision || 0);
+    }
     const { row: saved, error } = await dbInsert("ventas", row);
     if (error || !saved) return { ok: false, error: error || "No se pudo guardar", avisos: [] };
     setVentas(v => [saved, ...v]);
@@ -747,6 +790,9 @@ function App({ onLogout, rol }) {
       vendedora_id: nueva.id,
       nota: venta.nota ? `${venta.nota} ${marca}` : marca,
     };
+    // La venta pasa a otra persona, asi que le corresponde el % de ella. Se usa el
+    // que tiene hoy: no hay forma de saber cual tenia el dia de la venta.
+    if (hayColumnaPct) updates.comision_pct = Number(nueva.comision || 0);
     // Estaba paga: vuelve a pendiente para que se le pueda pagar a la correcta.
     if (venta.pagado) updates.pagado = false;
 
@@ -756,8 +802,8 @@ function App({ onLogout, rol }) {
     return { ok: true, error: null, eraPaga: !!venta.pagado, de: vieja ? String(vieja.nombre).trim() : "?", a: String(nueva.nombre).trim() };
   };
 
-  // Cambiar el % de comision ahora se guarda. Antes solo cambiaba en pantalla y
-  // volvia al valor viejo al recargar, despues de haber recalculado todo el historial.
+  // Cambiar el % de comision se guarda y vale PARA LAS VENTAS QUE VIENEN: cada
+  // venta ya cargada tiene estampado el % con el que se calculo (ver pctVenta).
   const cambiarComision = async (vendedoraId, comision) => {
     const r = await dbUpdate("vendedoras", vendedoraId, { comision: Number(comision) });
     if (!r.ok) return r;
@@ -777,12 +823,9 @@ function App({ onLogout, rol }) {
   const getVendedora = (id) => vendedoras.find(v => v.id === id);
 
   const getComisionMes = (vendedoraId, mesKey) => {
-    const v = getVendedora(vendedoraId);
-    if (!v) return 0;
-    const totalVentas = ventas
-      .filter(vt => (vt.vendedora_id || vt.vendedoraId) === vendedoraId && getMonthKey(vt.fecha) === mesKey)
-      .reduce((s, vt) => s + Number(vt.total || 0), 0);
-    return totalVentas * v.comision / 100;
+    if (!getVendedora(vendedoraId)) return 0;
+    return sumaComision(ventas.filter(vt =>
+      (vt.vendedora_id || vt.vendedoraId) === vendedoraId && getMonthKey(vt.fecha) === mesKey), vendedoras);
   };
 
   const getPagadoMes = (vendedoraId, mesKey) => {
@@ -1470,7 +1513,7 @@ function Resumen({ ventas, vendedoras, fmtPeso, MESES, getMonthKey }) {
       if (!m[k]) m[k] = { total: 0, comision: 0, ops: 0, ganancia: 0, costo: 0, conCosto: 0 };
       m[k].total += monto;
       m[k].ops += 1;
-      m[k].comision += vend ? monto * vend.comision / 100 : 0;
+      m[k].comision += vend ? comisionVenta(v, vendedoras) : 0;
       // La ganancia necesita el costo guardado por venta (columna `costo_total` en ventas).
       // Mientras no exista, queda en 0 y la fila se muestra vacia.
       const costo = Number(v.costo_total || 0);
@@ -1500,7 +1543,7 @@ function Resumen({ ventas, vendedoras, fmtPeso, MESES, getMonthKey }) {
       const vend = vendedoras.find(x => x.id === vid);
       if (!vend) return;
       if (!m[vid]) m[vid] = {};
-      m[vid][k] = (m[vid][k] || 0) + Number(v.total || 0) * vend.comision / 100;
+      m[vid][k] = (m[vid][k] || 0) + comisionVenta(v, vendedoras);
     });
     return m;
   })();
@@ -1753,7 +1796,10 @@ function Resumen({ ventas, vendedoras, fmtPeso, MESES, getMonthKey }) {
                   <td style={{ ...tdLabel, background: "#FFFDFB", fontSize: 12, fontWeight: 600, color: "#2C1A14" }}>
                     <span style={{ display: "inline-block", width: 7, height: 7, borderRadius: "50%",
                                    background: v.color || "#A85D43", marginRight: 7 }} />
-                    {v.nombre} <span style={{ color: "#9A7570", fontWeight: 500, fontSize: 11 }}>{v.comision}%</span>
+                    {v.nombre} <span style={{ color: "#9A7570", fontWeight: 500, fontSize: 11 }}>
+                      {etiquetaPct(ventas.filter(vt => (vt.vendedora_id || vt.vendedoraId) === v.id
+                                                    && String(getMonthKey(vt.fecha)).startsWith(String(anio))), vendedoras, v)}
+                    </span>
                   </td>
                   {MESES.map((_, i) => celda(cvm(v.id, anio, i), esFuturo(anio, i), { color: v.color || "#A85D43" }))}
                   <td style={{ ...tdTotal, fontSize: 13, color: v.color || "#A85D43" }}>
@@ -3190,13 +3236,14 @@ function Comisiones({ ventas, vendedoras, pagos, addPago, marcarVentasPagadas, c
     ventasSel.forEach(vt => {
       const mk = getMonthKey(vt.fecha);
       if (!mk) { sinFecha++; return; }
-      if (!porMes[mk]) porMes[mk] = { mes: mk, totalVentas: 0, ops: 0 };
+      if (!porMes[mk]) porMes[mk] = { mes: mk, totalVentas: 0, ops: 0, comision: 0 };
       porMes[mk].totalVentas += Number(vt.total || 0);
       porMes[mk].ops += 1;
+      // Venta por venta, con el % de cada una: si en el medio cambio el porcentaje,
+      // el pago tiene que dar exactamente lo que se debe, no un promedio.
+      porMes[mk].comision += comisionVenta(vt, vendedoras);
     });
-    const filas = Object.values(porMes)
-      .map(f => ({ ...f, comision: f.totalVentas * vendedora.comision / 100 }))
-      .sort((a, b) => a.mes.localeCompare(b.mes));
+    const filas = Object.values(porMes).sort((a, b) => a.mes.localeCompare(b.mes));
     return { filas, sinFecha };
   };
 
@@ -3243,12 +3290,11 @@ function Comisiones({ ventas, vendedoras, pagos, addPago, marcarVentasPagadas, c
         const ventasPendientes = ventas.filter(vt => (vt.vendedora_id || vt.vendedoraId) === v.id && !vt.pagado);
         const ventasPagadas = ventas.filter(vt => (vt.vendedora_id || vt.vendedoraId) === v.id && vt.pagado);
         const totalPendiente = ventasPendientes.reduce((s, vt) => s + Number(vt.total || 0), 0);
-        const comisionPendiente = totalPendiente * v.comision / 100;
+        const comisionPendiente = sumaComision(ventasPendientes, vendedoras);
         const hayPendientes = ventasPendientes.length > 0;
 
-        const montoSeleccionado = ventas
-          .filter(vt => seleccionadas.includes(vt.id))
-          .reduce((s, vt) => s + Number(vt.total || 0), 0) * v.comision / 100;
+        const montoSeleccionado = sumaComision(
+          ventas.filter(vt => seleccionadas.includes(vt.id)), vendedoras);
 
         return (
           <div key={v.id} className="card" style={{ borderLeft: `3px solid ${v.color}` }}>
@@ -3315,7 +3361,7 @@ function Comisiones({ ventas, vendedoras, pagos, addPago, marcarVentasPagadas, c
                       </div>
                       <div style={{ textAlign: "right", flexShrink: 0 }}>
                         <p style={{ fontSize: 13, fontWeight: 600 }}>{fmtPeso(totalPend)}</p>
-                        <p style={{ fontSize: 11, color: v.color }}>com: {fmtPeso(totalPend * v.comision / 100)}</p>
+                        <p style={{ fontSize: 11, color: v.color }}>com: {fmtPeso(sumaComision(ventasPendientes, vendedoras))}</p>
                       </div>
                     </div>
                   );
@@ -3334,7 +3380,7 @@ function Comisiones({ ventas, vendedoras, pagos, addPago, marcarVentasPagadas, c
                       </div>
                       <div style={{ textAlign: "right", flexShrink: 0 }}>
                         <p style={{ fontSize: 13, fontWeight: 600 }}>{fmtPeso(vt.total)}</p>
-                        <p style={{ fontSize: 11, color: v.color }}>com: {fmtPeso(Number(vt.total) * v.comision / 100)}</p>
+                        <p style={{ fontSize: 11, color: v.color }}>com: {fmtPeso(comisionVenta(vt, vendedoras))}</p>
                       </div>
                     </div>
                   );
@@ -3468,7 +3514,7 @@ function Historial({ ventas, vendedoras, fmtPeso, MESES, getMonthKey, cambiarVen
       const vend = vendedoras.find(x => x.id === (v.vendedora_id || v.vendedoraId));
       if (!vend) return;
       if (!m[k]) m[k] = {};
-      m[k][vend.id] = (m[k][vend.id] || 0) + Number(v.total || 0) * vend.comision / 100;
+      m[k][vend.id] = (m[k][vend.id] || 0) + comisionVenta(v, vendedoras);
     });
     return m;
   })();
@@ -3598,7 +3644,9 @@ function Historial({ ventas, vendedoras, fmtPeso, MESES, getMonthKey, cambiarVen
                 {vendsHist.map(v => (
                   <th key={v.id} style={{ padding: "8px 10px", textAlign: "right", fontSize: 11, fontWeight: 700,
                                           color: v.color || "#A85D43", whiteSpace: "nowrap" }}>
-                    {v.nombre} <span style={{ color: "#9A7570", fontWeight: 500 }}>{v.comision}%</span>
+                    {v.nombre} <span style={{ color: "#9A7570", fontWeight: 500 }}>
+                      {etiquetaPct(filtradas.filter(vt => (vt.vendedora_id || vt.vendedoraId) === v.id), vendedoras, v)}
+                    </span>
                   </th>
                 ))}
                 <th style={{ padding: "8px 16px", textAlign: "right", fontSize: 10, fontWeight: 600,
@@ -3657,7 +3705,7 @@ function Historial({ ventas, vendedoras, fmtPeso, MESES, getMonthKey, cambiarVen
               </button>
             )}
             <p style={{ fontSize: 10, color: "#7A5848", margin: 0 }}>
-              Calculado sobre las ventas que estás viendo, con el % actual de cada vendedor/a ·
+              Calculado sobre las ventas que estás viendo, con el % que tenía cada venta cuando se cargó ·
               esto es lo que le corresponde, no lo que ya se le pagó (eso está en Comisiones)
             </p>
           </div>
@@ -3799,8 +3847,8 @@ function Comparar({ ventas, vendedoras, fmtPeso, MESES, getMonthKey }) {
       ...v,
       totalA: getTotal(ventasA.filter(vt => (vt.vendedora_id || vt.vendedoraId) === v.id)),
       totalB: getTotal(ventasB.filter(vt => (vt.vendedora_id || vt.vendedoraId) === v.id)),
-      comisionA: getTotal(ventasA.filter(vt => (vt.vendedora_id || vt.vendedoraId) === v.id)) * v.comision / 100,
-      comisionB: getTotal(ventasB.filter(vt => (vt.vendedora_id || vt.vendedoraId) === v.id)) * v.comision / 100,
+      comisionA: sumaComision(ventasA.filter(vt => (vt.vendedora_id || vt.vendedoraId) === v.id), vendedoras),
+      comisionB: sumaComision(ventasB.filter(vt => (vt.vendedora_id || vt.vendedoraId) === v.id), vendedoras),
     }));
 
     return (
